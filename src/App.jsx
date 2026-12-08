@@ -24,8 +24,14 @@ import {
   Filter,
   Truck,
   Mail,
-  Package
+  Package,
+  FileSpreadsheet,
+  QrCode
 } from 'lucide-react';
+import PostManifestSection from './postManifest/components/PostManifestSection';
+import { extractAddressDetails } from './postManifest/utils/addressExtractor';
+import { DEFAULT_SENDER_SETTINGS } from './postManifest/data/referenceData';
+import { createParcelQrDataUrl } from './postManifest/utils/qrCode';
 
 const DEFAULT_FROM = `From,
 Aaral
@@ -139,7 +145,27 @@ export default function App() {
       return '';
     }
   });
-  const [activeTab, setActiveTab] = useState('cards'); // 'cards' | 'print' | 'settings' | 'history'
+  const [activeTab, setActiveTab] = useState('cards'); // 'cards' | 'print' | 'post-manifest' | 'settings' | 'history'
+  const [selectedPostParcelId, setSelectedPostParcelId] = useState(null);
+
+  // --- India Post Bulk Manifest State ---
+  const [postSettings, setPostSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ff_post_manifest_settings');
+      return saved ? JSON.parse(saved) : DEFAULT_SENDER_SETTINGS;
+    } catch (e) {
+      return DEFAULT_SENDER_SETTINGS;
+    }
+  });
+
+  const [postParcels, setPostParcels] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ff_post_manifest_parcels');
+      return saved ? JSON.parse(saved) : [];
+    } catch (e) {
+      return [];
+    }
+  });
 
   // --- Address History ---
   const [addressHistory, setAddressHistory] = useState(() => {
@@ -214,6 +240,21 @@ export default function App() {
   });
 
   const [previewScale, setPreviewScale] = useState(1.0);
+  const [parcelQrImages, setParcelQrImages] = useState({});
+
+  useEffect(() => {
+    let cancelled = false;
+    const generateCodes = async () => {
+      const entries = await Promise.all(recipients.map(async (rec) => {
+        const linkedParcel = postParcels.find(p => p.recipientId === rec.id);
+        const parcelId = linkedParcel?.id || rec.id;
+        return [rec.id, await createParcelQrDataUrl(parcelId)];
+      }));
+      if (!cancelled) setParcelQrImages(Object.fromEntries(entries));
+    };
+    generateCodes().catch(error => console.error('Unable to generate parcel QR codes:', error));
+    return () => { cancelled = true; };
+  }, [recipients, postParcels]);
 
   // --- Effects ---
   useEffect(() => {
@@ -373,6 +414,98 @@ export default function App() {
     window.print();
   };
 
+  // Save Post Manifest state to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem('ff_post_manifest_parcels', JSON.stringify(postParcels));
+    } catch (e) {
+      console.error('Error saving ff_post_manifest_parcels:', e);
+    }
+  }, [postParcels]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ff_post_manifest_settings', JSON.stringify(postSettings));
+    } catch (e) {
+      console.error('Error saving ff_post_manifest_settings:', e);
+    }
+  }, [postSettings]);
+
+  // Keep every Post-labeled address represented in the manifest.
+  useEffect(() => {
+    const postRecipients = recipients.filter(r => r.type === 'Post');
+    if (postRecipients.length === 0) return;
+
+    setPostParcels(prev => {
+      const existingRecipientIds = new Set(prev.map(parcel => parcel.recipientId).filter(Boolean));
+      const missingRecipients = postRecipients.filter(r => !existingRecipientIds.has(r.id));
+      if (missingRecipients.length === 0) return prev;
+
+      const newParcels = missingRecipients.map(r => {
+        const extracted = extractAddressDetails(r.text);
+        return {
+          id: 'p_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+          recipientId: r.id,
+          barcode: '',
+          status: 'Pending',
+          dispatchedAt: null,
+          dispatchNote: '',
+          weight: postSettings.defaultWeight || 0.5,
+          pincode: extracted.pincode || '',
+          receiverName: extracted.receiverName || '',
+          receiverMobile: extracted.receiverMobile || '',
+          length: postSettings.defaultLength || 30,
+          breadth: postSettings.defaultBreadth || 20,
+          height: postSettings.defaultHeight || 5,
+          rawAddress: r.text,
+          createdAt: new Date().toISOString()
+        };
+      });
+      return [...prev, ...newParcels];
+    });
+  }, [recipients, postSettings.defaultWeight, postSettings.defaultLength, postSettings.defaultBreadth, postSettings.defaultHeight]);
+
+  // Sync a recipient label to postParcels
+  const syncRecipientToPostManifest = (rec) => {
+    if (!rec || !rec.text) return;
+    const extracted = extractAddressDetails(rec.text);
+    setPostParcels(prev => {
+      const existingIdx = prev.findIndex(p => p.recipientId === rec.id);
+      if (existingIdx !== -1) {
+        const existing = prev[existingIdx];
+        const updated = {
+          ...existing,
+          rawAddress: rec.text,
+          receiverName: existing.receiverName || extracted.receiverName,
+          receiverMobile: existing.receiverMobile || extracted.receiverMobile,
+          pincode: existing.pincode || extracted.pincode
+        };
+        const next = [...prev];
+        next[existingIdx] = updated;
+        return next;
+      } else {
+        const newParcel = {
+          id: 'p_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+          recipientId: rec.id,
+          barcode: '',
+          status: 'Pending',
+          dispatchedAt: null,
+          dispatchNote: '',
+          weight: postSettings.defaultWeight || 0.5,
+          pincode: extracted.pincode || '',
+          receiverName: extracted.receiverName || '',
+          receiverMobile: extracted.receiverMobile || '',
+          length: postSettings.defaultLength || 30,
+          breadth: postSettings.defaultBreadth || 20,
+          height: postSettings.defaultHeight || 5,
+          rawAddress: rec.text,
+          createdAt: new Date().toISOString()
+        };
+        return [...prev, newParcel];
+      }
+    });
+  };
+
   // --- Handlers ---
   const handleRecipientChange = (id, text) => {
     setRecipients(prev => prev.map(item => {
@@ -381,6 +514,25 @@ export default function App() {
       }
       return item;
     }));
+
+    // If this recipient is in postParcels, update its raw address and sync extracted info
+    setPostParcels(prev => {
+      const idx = prev.findIndex(p => p.recipientId === id);
+      if (idx !== -1) {
+        const existing = prev[idx];
+        const extracted = extractAddressDetails(text);
+        const next = [...prev];
+        next[idx] = {
+          ...existing,
+          rawAddress: text,
+          receiverName: existing.receiverName ? existing.receiverName : extracted.receiverName,
+          pincode: existing.pincode ? existing.pincode : extracted.pincode,
+          receiverMobile: existing.receiverMobile ? existing.receiverMobile : extracted.receiverMobile
+        };
+        return next;
+      }
+      return prev;
+    });
   };
 
   const handleRecipientTypeChange = (id, type) => {
@@ -390,14 +542,80 @@ export default function App() {
       }
       return item;
     }));
+
+    if (type === 'Post') {
+      const rec = recipients.find(r => r.id === id);
+      if (rec) {
+        syncRecipientToPostManifest(rec);
+      }
+    }
   };
 
   const setAllRecipientsType = (type) => {
-    setRecipients(prev => prev.map(item => ({ ...item, type })));
+    setRecipients(prev => {
+      const updated = prev.map(item => ({ ...item, type }));
+      if (type === 'Post') {
+        updated.forEach(rec => syncRecipientToPostManifest(rec));
+      }
+      return updated;
+    });
   };
 
   const deleteRecipient = (id) => {
     setRecipients(prev => prev.filter(item => item.id !== id));
+    setPostParcels(prev => prev.filter(p => p.recipientId !== id));
+  };
+
+  const handleUpdatePostParcel = (parcelData) => {
+    setPostParcels(prev => {
+      const idx = prev.findIndex(p => p.id === parcelData.id);
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = parcelData;
+        return next;
+      }
+      return [parcelData, ...prev];
+    });
+  };
+
+  const handleDeletePostParcel = (id) => {
+    setPostParcels(prev => prev.filter(p => p.id !== id));
+    if (selectedPostParcelId === id) {
+      setSelectedPostParcelId(null);
+    }
+  };
+
+  const handleDuplicatePostParcel = (parcel) => {
+    const clone = {
+      ...parcel,
+      id: 'p_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+      recipientId: null, // detached clone
+      barcode: '',
+      createdAt: new Date().toISOString()
+    };
+    setPostParcels(prev => [clone, ...prev]);
+  };
+
+  const handleClearAllPostParcels = () => {
+    if (window.confirm('Are you sure you want to clear all parcels from the India Post Manifest?')) {
+      setPostParcels([]);
+      setSelectedPostParcelId(null);
+    }
+  };
+
+  const handleDispatchParcel = (parcel, status, note = '') => {
+    if (!parcel) return;
+    handleUpdatePostParcel({
+      ...parcel,
+      status,
+      dispatchNote: note.trim(),
+      dispatchedAt: status === 'Dispatched' ? new Date().toISOString() : parcel.dispatchedAt || null
+    });
+  };
+
+  const handleSavePostSettings = (newSettings) => {
+    setPostSettings(newSettings);
+    localStorage.setItem('ff_post_manifest_settings', JSON.stringify(newSettings));
   };
 
   const addEmptyRecipient = () => {
@@ -659,6 +877,14 @@ export default function App() {
         const barcodeText = `*FASHION-${rec.id.toUpperCase()}*`;
         doc.text(barcodeText, 2.0, barcodeY + barcodeH + 0.12, { align: 'center' });
       }
+
+      if (parcelQrImages[rec.id]) {
+        try {
+          doc.addImage(parcelQrImages[rec.id], 'PNG', 0.18, 5.12, 0.68, 0.68);
+        } catch (e) {
+          console.error('Failed to add parcel QR code to PDF', e);
+        }
+      }
     });
 
     doc.save('fashionfusion_shipping_labels.pdf');
@@ -762,6 +988,14 @@ export default function App() {
           <div className="right-panel-header">
             <div className="tab-buttons">
               <button 
+                className={`tab-btn ${activeTab === 'dispatch' ? 'active' : ''}`}
+                onClick={() => setActiveTab('dispatch')}
+                title="Scan parcel QR codes and update status"
+              >
+                <QrCode size={16} />
+                Dispatch Scanner
+              </button>
+              <button
                 className={`tab-btn ${activeTab === 'cards' ? 'active' : ''}`}
                 onClick={() => setActiveTab('cards')}
               >
@@ -774,6 +1008,14 @@ export default function App() {
               >
                 <FileText size={16} />
                 4"x6" Preview
+              </button>
+              <button
+                className={`tab-btn ${activeTab === 'post-manifest' ? 'active' : ''}`}
+                onClick={() => setActiveTab('post-manifest')}
+                title="India Post Excel Manifest generator with exact 48 columns"
+              >
+                <FileSpreadsheet size={16} style={{ color: activeTab === 'post-manifest' ? 'inherit' : '#10b981' }} />
+                Post Details Excel ({postParcels.length})
               </button>
               <button 
                 className={`tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
@@ -829,6 +1071,37 @@ export default function App() {
                 </div>
               )}
 
+              {/* POST MANIFEST BANNER NOTIFICATION */}
+              {recipients.some(r => r.type === 'Post') && (
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '0.65rem 0.95rem',
+                  backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  borderRadius: 'var(--radius-sm)',
+                  marginBottom: '1rem',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem' }}>
+                    <FileSpreadsheet size={16} style={{ color: '#10b981' }} />
+                    <span>
+                      <strong>{recipients.filter(r => r.type === 'Post').length}</strong> label(s) marked as <strong>Post</strong> are in the Post Section.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ backgroundColor: '#10b981', borderColor: '#10b981', fontSize: '0.78rem', padding: '0.3rem 0.75rem' }}
+                    onClick={() => setActiveTab('post-manifest')}
+                  >
+                    Open Post Details Excel →
+                  </button>
+                </div>
+              )}
+
               <div className="cards-grid">
                 {recipients.map((rec, idx) => {
                   const isPost = rec.type === 'Post';
@@ -872,10 +1145,32 @@ export default function App() {
                         </div>
                       </div>
 
-                      {isPost && contractorId && (
-                        <div style={{ fontSize: '0.75rem', color: '#d97706', backgroundColor: 'var(--bg-input)', padding: '0.35rem 0.6rem', borderRadius: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px dashed #d97706' }}>
-                          <span style={{ fontWeight: '700', fontFamily: 'monospace' }}>{contractorId}</span>
-                          <span style={{ fontSize: '0.7rem', opacity: 0.8 }}>(Printed Top Right)</span>
+                      {isPost && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                          {contractorId && (
+                            <div style={{ fontSize: '0.75rem', color: '#d97706', backgroundColor: 'var(--bg-input)', padding: '0.35rem 0.6rem', borderRadius: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px dashed #d97706' }}>
+                              <span style={{ fontWeight: '700', fontFamily: 'monospace' }}>{contractorId}</span>
+                              <span style={{ fontSize: '0.7rem', opacity: 0.8 }}>(Printed Top Right)</span>
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'rgba(16, 185, 129, 0.08)', padding: '0.3rem 0.6rem', borderRadius: '6px', border: '1px solid rgba(16, 185, 129, 0.25)' }}>
+                            <span style={{ fontSize: '0.72rem', color: '#10b981', fontWeight: '600' }}>
+                              ✓ In Post Manifest
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem', color: '#10b981', borderColor: 'rgba(16, 185, 129, 0.4)' }}
+                              onClick={() => {
+                                setSelectedPostParcelId(rec.id);
+                                setActiveTab('post-manifest');
+                              }}
+                              title="Enter weight and parcel dimensions in Excel Making"
+                            >
+                              <FileSpreadsheet size={12} />
+                              <span>Excel Making →</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                       
@@ -1042,6 +1337,14 @@ export default function App() {
                                 <div style={{ whiteSpace: 'pre-wrap', fontFamily: 'var(--font-sans)' }}>{effectiveFrom}</div>
                                 
                                 {/* Mock Barcode inside Bottom half */}
+                                {parcelQrImages[rec.id] && (
+                                  <img
+                                    src={parcelQrImages[rec.id]}
+                                    alt="Parcel dispatch QR code"
+                                    title="Scan this QR code to update dispatch status"
+                                    style={{ position: 'absolute', bottom: '0.12in', left: '0.15in', width: '0.68in', height: '0.68in' }}
+                                  />
+                                )}
                                 {showBarcode && (
                                   <div style={{
                                     position: 'absolute',
@@ -1673,6 +1976,25 @@ export default function App() {
             </div>
           )}
 
+          {/* TAB 5: INDIA POST DETAILS EXCEL MANIFEST */}
+          {(activeTab === 'post-manifest' || activeTab === 'dispatch') && (
+            <PostManifestSection
+              postParcels={postParcels}
+              onUpdateParcel={handleUpdatePostParcel}
+              onDeleteParcel={handleDeletePostParcel}
+              onDuplicateParcel={handleDuplicatePostParcel}
+              onClearAll={handleClearAllPostParcels}
+              postSettings={postSettings}
+              onSaveSettings={handleSavePostSettings}
+              recipients={recipients}
+              onSwitchToLabels={() => setActiveTab('cards')}
+              onSwitchToHistory={() => setActiveTab('history')}
+              selectedParcelId={selectedPostParcelId}
+              onDispatchParcel={handleDispatchParcel}
+              defaultSubTab={activeTab === 'dispatch' ? 'dispatch' : 'making'}
+            />
+          )}
+
         </section>
 
       </main>
@@ -1773,6 +2095,14 @@ export default function App() {
                     <span className="pl-barcode-text">{barcodeValue}</span>
                   </div>
                 )}
+                {parcelQrImages[rec.id] && (
+                  <img
+                    src={parcelQrImages[rec.id]}
+                    alt="Parcel dispatch QR code"
+                    className="pl-qr-code"
+                    title="Scan this QR code to update dispatch status"
+                  />
+                )}
               </div>
             </div>
           );
@@ -1782,4 +2112,3 @@ export default function App() {
     </div>
   );
 }
-

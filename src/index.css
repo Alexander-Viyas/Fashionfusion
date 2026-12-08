@@ -1389,6 +1389,14 @@ textarea {
     align-items: center !important;
   }
 
+  .pl-qr-code {
+    position: absolute;
+    left: 0.18in;
+    bottom: 0.13in;
+    width: 0.68in;
+    height: 0.68in;
+  }
+
   .pl-barcode-bars {
     display: flex !important;
     height: 0.4in !important;
