@@ -598,6 +598,7 @@ export default function App() {
 
   const handleClearAllPostParcels = () => {
     if (window.confirm('Are you sure you want to clear all parcels from the India Post Manifest?')) {
+      localStorage.removeItem('ff_post_manifest_parcels');
       setPostParcels([]);
       setSelectedPostParcelId(null);
     }

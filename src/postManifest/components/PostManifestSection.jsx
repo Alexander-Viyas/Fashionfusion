@@ -531,6 +531,17 @@ export default function PostManifestSection({
         <div className="post-action-buttons">
           <button
             type="button"
+            className="btn btn-danger btn-sm"
+            onClick={onClearAll}
+            disabled={postParcels.length === 0}
+            title="Clear all added Excel parcel details"
+          >
+            <Trash2 size={14} />
+            <span>Clear Excel Details</span>
+          </button>
+
+          <button
+            type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => { setSubTab('dispatch'); setScannerMode('dispatch'); setIsScannerOpen(true); }}
             title="Scan a printed parcel QR code and update its dispatch status"
